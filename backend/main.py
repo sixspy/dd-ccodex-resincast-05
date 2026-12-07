@@ -5,17 +5,17 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from backend import actions_svc, ops_manual, ref_catalog, reports_svc
+from backend import actions_svc, estimate_slips, metrics_svc, ops_manual, ref_catalog, reports_svc
 from backend.casting import jobs as job_svc
 from backend.config import APP_TITLE, APP_VERSION, static_root
 from backend.cure import bays as bay_svc
 from backend.cure import telemetry as cure_telemetry
-from backend.db import bootstrap
+from backend.db import bootstrap, connect
 from backend.inventory import pails as pail_svc
 from backend.portal import auth
 from backend.qa import hardness as qa_svc
@@ -42,10 +42,24 @@ _conn: sqlite3.Connection | None = None
 
 
 def conn() -> sqlite3.Connection:
+    """启动期/健康检查用的进程级连接（会触发建库与种子）。"""
     global _conn
     if _conn is None:
         _conn = bootstrap()
     return _conn
+
+
+def get_db() -> sqlite3.Connection:
+    """每请求一个独立连接：并发写请求各自持有连接，
+
+    由动作写口内的 BEGIN IMMEDIATE 与 SQLite busy_timeout 串行化，
+    避免共享单连接在多线程下交错，也让争用测试/双请求脚本打到真实锁。
+    """
+    db = connect()
+    try:
+        yield db
+    finally:
+        db.close()
 
 
 app = FastAPI(title=APP_TITLE, version=APP_VERSION)
@@ -111,58 +125,55 @@ def api_me(authorization: str | None = Header(None), x_token: str | None = Heade
 
 
 @app.get("/api/health")
-def api_health():
-    c = conn()
-    jobs = c.execute("SELECT COUNT(*) FROM casting_jobs").fetchone()[0]
-    molds = c.execute("SELECT COUNT(*) FROM molds").fetchone()[0]
+def api_health(db: sqlite3.Connection = Depends(get_db)):
+    jobs = db.execute("SELECT COUNT(*) FROM casting_jobs").fetchone()[0]
+    molds = db.execute("SELECT COUNT(*) FROM molds").fetchone()[0]
     return {"ok": True, "jobs": jobs, "molds": molds}
 
 
 @app.get("/api/metrics/summary")
 def api_metrics_summary(
-    authorization: str | None = Header(None), x_token: str | None = Header(None),
+    db: sqlite3.Connection = Depends(get_db),
+    authorization: str | None = Header(None),
+    x_token: str | None = Header(None),
 ):
     _user(authorization, x_token)
-    buckets = job_svc.metrics_buckets(conn())
-    bays = bay_svc.list_bays(conn())
-    busy_bays = sum(1 for b in bays if b["status"] != "空闲")
-    pails = pail_svc.list_pails(conn())
-    low_pails = sum(1 for p in pails if float(p["remain_kg"]) < 5)
-    return {
-        "ok": True,
-        "tiles": {
-            "在浇注": buckets["pouring"],
-            "固化中": buckets["curing"],
-            "待脱模": buckets["demold_pending"],
-            "合格待出": buckets["release_ready"],
-        },
-        "buckets": buckets,
-        "busy_bays": busy_bays,
-        "low_pails": low_pails,
-    }
+    return metrics_svc.summary(db)
 
 
 @app.get("/api/jobs")
 def api_jobs(
     status: str | None = None,
+    db: sqlite3.Connection = Depends(get_db),
     authorization: str | None = Header(None),
     x_token: str | None = Header(None),
 ):
     _user(authorization, x_token)
-    items = job_svc.list_jobs(conn(), status=status)
+    items = job_svc.list_jobs(db, status=status)
     return {"ok": True, "items": items}
 
 
 @app.get("/api/jobs/{job_id}")
 def api_job_detail(
     job_id: int,
+    db: sqlite3.Connection = Depends(get_db),
     authorization: str | None = Header(None),
     x_token: str | None = Header(None),
 ):
     _user(authorization, x_token)
-    job = job_svc.get_job(conn(), job_id)
-    tl = job_svc.timeline(conn(), job_id)
-    return {"ok": True, "job": job, "timeline": tl}
+    job = job_svc.get_job(db, job_id)
+    tl = job_svc.timeline(db, job_id)
+    slips = estimate_slips.list_slips(db, job_id=job_id)
+    attempts = db.execute(
+        "SELECT * FROM scale_read_attempts WHERE job_id = ? ORDER BY id", (job_id,)
+    ).fetchall()
+    return {
+        "ok": True,
+        "job": job,
+        "timeline": tl,
+        "estimate_slips": slips,
+        "scale_attempts": [{k: a[k] for k in a.keys()} for a in attempts],
+    }
 
 
 class DraftJobBody(BaseModel):
@@ -177,12 +188,13 @@ class DraftJobBody(BaseModel):
 @app.post("/api/jobs/draft")
 def api_jobs_draft(
     body: DraftJobBody,
+    db: sqlite3.Connection = Depends(get_db),
     authorization: str | None = Header(None),
     x_token: str | None = Header(None),
 ):
     user = _user(authorization, x_token, write=True)
     job = job_svc.create_draft_job(
-        conn(),
+        db,
         job_code=body.job_code,
         mold_id=body.mold_id,
         recipe_id=body.recipe_id,
@@ -203,13 +215,14 @@ class ClaimMoldBody(BaseModel):
 @app.post("/api/actions/claim-mold")
 def api_claim_mold(
     body: ClaimMoldBody,
+    db: sqlite3.Connection = Depends(get_db),
     authorization: str | None = Header(None),
     x_token: str | None = Header(None),
 ):
     user = _user(authorization, x_token, write=True)
-    actions_svc.pre_demold_gate_for_next(conn(), body.mold_id, user["username"])
+    actions_svc.pre_demold_gate_for_next(db, body.mold_id, user["username"])
     result = actions_svc.claim_mold(
-        conn(),
+        db,
         mold_id=body.mold_id,
         job_id=body.job_id,
         lane=body.lane,
@@ -227,12 +240,13 @@ class PourBody(BaseModel):
 @app.post("/api/actions/pour")
 def api_pour(
     body: PourBody,
+    db: sqlite3.Connection = Depends(get_db),
     authorization: str | None = Header(None),
     x_token: str | None = Header(None),
 ):
     user = _user(authorization, x_token, write=True)
     job = actions_svc.start_pour(
-        conn(),
+        db,
         job_id=body.job_id,
         vacuum_kpa=body.vacuum_kpa,
         clamp_ok=body.clamp_ok,
@@ -243,7 +257,13 @@ def api_pour(
 
 class PourWeightBody(BaseModel):
     job_id: int
-    pour_weight_g: float
+    # 兼容旧口径：直接给正的实称克数（视为地磅回传）
+    pour_weight_g: float | None = None
+    # resincast-05 称重入口的显式空读/回传/估算字段
+    scale_reading_g: float | None = None
+    screen_blank: bool = False
+    estimate_g: float | None = None
+    estimate_source: str = ""
     return_weight_g: float | None = None
     same_pen: bool = True
 
@@ -251,19 +271,83 @@ class PourWeightBody(BaseModel):
 @app.post("/api/actions/pour-weight")
 def api_pour_weight(
     body: PourWeightBody,
+    db: sqlite3.Connection = Depends(get_db),
     authorization: str | None = Header(None),
     x_token: str | None = Header(None),
 ):
     user = _user(authorization, x_token, write=True)
     job = actions_svc.record_pour_weight(
-        conn(),
+        db,
         job_id=body.job_id,
         pour_weight_g=body.pour_weight_g,
         return_weight_g=body.return_weight_g,
         operator=user["username"],
         same_pen=body.same_pen,
+        scale_reading_g=body.scale_reading_g,
+        screen_blank=body.screen_blank,
+        estimate_g=body.estimate_g,
+        estimate_source=body.estimate_source,
     )
     return {"ok": True, "job": job}
+
+
+class EstimateSlipBody(BaseModel):
+    job_id: int
+    estimate_g: float
+    source_label: str = ""
+    slip_code: str | None = None
+    note: str = ""
+
+
+@app.post("/api/actions/estimate-slip")
+def api_save_estimate_slip(
+    body: EstimateSlipBody,
+    db: sqlite3.Connection = Depends(get_db),
+    authorization: str | None = Header(None),
+    x_token: str | None = Header(None),
+):
+    """把估算克数存进影子估算条（永不进正式重量、永不扣余量）。"""
+    user = _user(authorization, x_token, write=True)
+    slip = estimate_slips.save_shadow_slip(
+        db,
+        job_id=body.job_id,
+        estimate_g=body.estimate_g,
+        source_label=body.source_label,
+        slip_code=body.slip_code,
+        note=body.note,
+        operator=user["username"],
+    )
+    return {"ok": True, "slip": slip}
+
+
+@app.get("/api/estimate-slips")
+def api_list_estimate_slips(
+    job_id: int | None = None,
+    status: str | None = None,
+    db: sqlite3.Connection = Depends(get_db),
+    authorization: str | None = Header(None),
+    x_token: str | None = Header(None),
+):
+    _user(authorization, x_token)
+    return {"ok": True, "items": estimate_slips.list_slips(db, job_id=job_id, status=status)}
+
+
+class VoidSlipBody(BaseModel):
+    reason: str = ""
+
+
+@app.post("/api/actions/estimate-slip/{slip_id}/void")
+def api_void_estimate_slip(
+    slip_id: int,
+    body: VoidSlipBody | None = None,
+    db: sqlite3.Connection = Depends(get_db),
+    authorization: str | None = Header(None),
+    x_token: str | None = Header(None),
+):
+    user = _user(authorization, x_token, write=True)
+    reason = body.reason if body else ""
+    slip = estimate_slips.void_slip(db, slip_id, operator=user["username"], reason=reason)
+    return {"ok": True, "slip": slip}
 
 
 class CureBody(BaseModel):
@@ -274,12 +358,13 @@ class CureBody(BaseModel):
 @app.post("/api/actions/enter-cure")
 def api_enter_cure(
     body: CureBody,
+    db: sqlite3.Connection = Depends(get_db),
     authorization: str | None = Header(None),
     x_token: str | None = Header(None),
 ):
     user = _user(authorization, x_token, write=True)
     job = actions_svc.enter_curing(
-        conn(), body.job_id, body.bay_id, user["username"]
+        db, body.job_id, body.bay_id, user["username"]
     )
     return {"ok": True, "job": job}
 
@@ -287,22 +372,24 @@ def api_enter_cure(
 @app.post("/api/actions/enter-demold/{job_id}")
 def api_enter_demold(
     job_id: int,
+    db: sqlite3.Connection = Depends(get_db),
     authorization: str | None = Header(None),
     x_token: str | None = Header(None),
 ):
     user = _user(authorization, x_token, write=True)
-    job = actions_svc.enter_demold(conn(), job_id, user["username"])
+    job = actions_svc.enter_demold(db, job_id, user["username"])
     return {"ok": True, "job": job}
 
 
 @app.get("/api/qa/samples")
 def api_qa_samples(
     job_id: int | None = None,
+    db: sqlite3.Connection = Depends(get_db),
     authorization: str | None = Header(None),
     x_token: str | None = Header(None),
 ):
     _user(authorization, x_token)
-    items = qa_svc.list_samples(conn(), job_id=job_id)
+    items = qa_svc.list_samples(db, job_id=job_id)
     return {"ok": True, "items": items}
 
 
@@ -314,12 +401,13 @@ class SampleBody(BaseModel):
 @app.post("/api/qa/samples")
 def api_qa_take_sample(
     body: SampleBody,
+    db: sqlite3.Connection = Depends(get_db),
     authorization: str | None = Header(None),
     x_token: str | None = Header(None),
 ):
     user = _user(authorization, x_token, write=True)
     item = qa_svc.take_sample(
-        conn(),
+        db,
         sample_code=body.sample_code,
         job_id=body.job_id,
         operator=user["username"],
@@ -336,12 +424,13 @@ class SampleResultBody(BaseModel):
 @app.post("/api/qa/samples/result")
 def api_qa_sample_result(
     body: SampleResultBody,
+    db: sqlite3.Connection = Depends(get_db),
     authorization: str | None = Header(None),
     x_token: str | None = Header(None),
 ):
     user = _user(authorization, x_token, write=True)
     item = qa_svc.record_result(
-        conn(),
+        db,
         sample_id=body.sample_id,
         shored_hb=body.shored_hb,
         passed=body.passed,
@@ -353,54 +442,69 @@ def api_qa_sample_result(
 @app.post("/api/qa/release/{job_id}")
 def api_qa_release(
     job_id: int,
+    db: sqlite3.Connection = Depends(get_db),
     authorization: str | None = Header(None),
     x_token: str | None = Header(None),
 ):
     user = _user(authorization, x_token, write=True)
-    job = qa_svc.try_mark_release(conn(), job_id, user["username"])
+    job = qa_svc.try_mark_release(db, job_id, user["username"])
     return {"ok": True, "job": job}
 
 
 @app.get("/api/cure/bays")
 def api_bays(
+    db: sqlite3.Connection = Depends(get_db),
     authorization: str | None = Header(None), x_token: str | None = Header(None)
 ):
     _user(authorization, x_token)
-    return {"ok": True, "items": bay_svc.list_bays(conn())}
+    return {"ok": True, "items": bay_svc.list_bays(db)}
 
 
 @app.get("/api/cure/telemetry")
 def api_cure_telemetry(
+    db: sqlite3.Connection = Depends(get_db),
     authorization: str | None = Header(None), x_token: str | None = Header(None)
 ):
     _user(authorization, x_token)
-    return {"ok": True, "items": cure_telemetry.all_live(conn())}
+    return {"ok": True, "items": cure_telemetry.all_live(db)}
 
 
 @app.get("/api/inventory/pails")
 def api_pails(
+    db: sqlite3.Connection = Depends(get_db),
     authorization: str | None = Header(None), x_token: str | None = Header(None)
 ):
     _user(authorization, x_token)
     return {
         "ok": True,
-        "items": pail_svc.list_pails(conn()),
-        "recipes": pail_svc.list_recipes(conn()),
+        "items": pail_svc.list_pails(db),
+        "recipes": pail_svc.list_recipes(db),
     }
+
+
+@app.get("/api/inventory/ledger")
+def api_inventory_ledger(
+    db: sqlite3.Connection = Depends(get_db),
+    authorization: str | None = Header(None), x_token: str | None = Header(None)
+):
+    _user(authorization, x_token)
+    return {"ok": True, "items": pail_svc.list_ledger(db)}
 
 
 @app.get("/api/molds")
 def api_molds(
+    db: sqlite3.Connection = Depends(get_db),
     authorization: str | None = Header(None), x_token: str | None = Header(None)
 ):
     _user(authorization, x_token)
-    rows = conn().execute("SELECT * FROM molds ORDER BY mold_code").fetchall()
+    rows = db.execute("SELECT * FROM molds ORDER BY mold_code").fetchall()
     items = [{k: r[k] for k in r.keys()} for r in rows]
     return {"ok": True, "items": items}
 
 
 @app.get("/api/handbook")
 def api_handbook(
+    db: sqlite3.Connection = Depends(get_db),
     authorization: str | None = Header(None), x_token: str | None = Header(None)
 ):
     _user(authorization, x_token)
@@ -412,14 +516,16 @@ def api_handbook(
 
 @app.get("/api/reports/shift")
 def api_reports_shift(
+    db: sqlite3.Connection = Depends(get_db),
     authorization: str | None = Header(None), x_token: str | None = Header(None)
 ):
     _user(authorization, x_token)
-    return {"ok": True, "report": reports_svc.compose_shift_report(conn())}
+    return {"ok": True, "report": reports_svc.compose_shift_report(db)}
 
 
 @app.get("/api/open-cuts")
 def api_open_cuts(
+    db: sqlite3.Connection = Depends(get_db),
     authorization: str | None = Header(None), x_token: str | None = Header(None)
 ):
     _user(authorization, x_token)

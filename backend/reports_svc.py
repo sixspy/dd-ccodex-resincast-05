@@ -15,10 +15,17 @@ def daily_summary(conn: sqlite3.Connection) -> dict[str, Any]:
     scrap = conn.execute(
         "SELECT COUNT(*) FROM casting_jobs WHERE status IN ('整模报废','影子隔离')"
     ).fetchone()[0]
+    wq = job_svc.weight_quality_summary(conn)
     return {
         "buckets": buckets,
         "trial_jobs": int(trials),
         "scrap_or_shadow": int(scrap),
+        # resincast-05：实产只认地磅实称正式重量；影子估算单列，绝不计入实产
+        "actual_jobs": wq["actual_jobs"],
+        "actual_pour_g": wq["actual_pour_g"],
+        "shadow_slips": wq["shadow_slips"],
+        "shadow_estimate_g": wq["shadow_estimate_g"],
+        "production_basis": wq["production_basis"],
     }
 
 
@@ -67,6 +74,7 @@ def bay_heatmap(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 def compose_shift_report(conn: sqlite3.Connection) -> dict[str, Any]:
     return {
         "summary": daily_summary(conn),
+        "weight_quality": job_svc.weight_quality_summary(conn),
         "molds": mold_utilization(conn),
         "pails": pail_turnover(conn),
         "bays": bay_heatmap(conn),

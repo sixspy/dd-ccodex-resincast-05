@@ -36,8 +36,21 @@ def get_pail(conn: sqlite3.Connection, pail_id: int) -> dict[str, Any]:
 
 
 def deduct_remain(
-    conn: sqlite3.Connection, pail_id: int, used_kg: float, operator: str
+    conn: sqlite3.Connection,
+    pail_id: int,
+    used_kg: float,
+    operator: str,
+    *,
+    job_id: int | None = None,
+    kind: str = "实称扣减",
+    commit: bool = True,
 ) -> dict[str, Any]:
+    """按实称用量扣减料桶余量。
+
+    ``commit=False`` 时只在调用方事务内执行（动作写口把重量写入与扣减
+    收进同一事务）；扣减流水带 ``kind`` 与 ``job_id``，料桶页据此区分
+    「实称扣减」与任何估算来源，估算路径根本不会调用本函数。
+    """
     used = require_positive(used_kg, "扣减量须为正")
     pail = get_pail(conn, pail_id)
     remain = float(pail["remain_kg"])
@@ -55,13 +68,38 @@ def deduct_remain(
     )
     conn.execute(
         """
-        INSERT INTO pour_events (job_id, event_type, detail, recorded_at, operator)
-        VALUES (0, '料桶扣减', ?, ?, ?)
+        INSERT INTO pour_events (job_id, event_type, detail, kind, recorded_at, operator)
+        VALUES (?, '料桶扣减', ?, ?, ?, ?)
         """,
-        (f"桶 {pail['pail_code']} 扣 {used}kg", utc_now(), operator),
+        (
+            job_id if job_id is not None else 0,
+            f"桶 {pail['pail_code']} {kind} {used}kg",
+            kind,
+            utc_now(),
+            operator,
+        ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return get_pail(conn, pail_id)
+
+
+def list_ledger(conn: sqlite3.Connection, limit: int = 120) -> list[dict[str, Any]]:
+    """料桶扣减/事件台账（料桶页走查：每条减重都能看出是不是实称）。"""
+    limit = max(1, min(int(limit), 500))
+    rows = conn.execute(
+        """
+        SELECT e.id, e.job_id, j.job_code, e.event_type, e.kind,
+               e.detail, e.recorded_at, e.operator
+        FROM pour_events e
+        LEFT JOIN casting_jobs j ON j.id = e.job_id
+        WHERE e.event_type = '料桶扣减'
+        ORDER BY e.id DESC
+        LIMIT ?
+        """,
+        (limit,),
+    ).fetchall()
+    return [row_to_dict(r) for r in rows]  # type: ignore[misc]
 
 
 def bind_pail_recipe(

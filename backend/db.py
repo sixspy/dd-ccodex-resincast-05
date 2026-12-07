@@ -90,7 +90,44 @@ CREATE TABLE IF NOT EXISTS casting_jobs (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   operator TEXT DEFAULT '',
-  note TEXT DEFAULT ''
+  note TEXT DEFAULT '',
+  weight_verified INTEGER NOT NULL DEFAULT 0,
+  weight_source TEXT NOT NULL DEFAULT '未称',
+  scale_reading_g REAL DEFAULT NULL,
+  scale_blank INTEGER NOT NULL DEFAULT 0,
+  weight_recorded_at TEXT DEFAULT ''
+);
+
+-- 影子估算条：空读时估算/昨日皮重的唯一合法栖身处，与正式重量栏物理分离。
+-- is_actual 恒为 0：估算条即使被真实读数触发升正，也不改写其「估算」身份；
+-- 正式重量以 casting_jobs.pour_weight_g + weight_verified=1 为准。
+CREATE TABLE IF NOT EXISTS estimate_slips (
+  id INTEGER PRIMARY KEY,
+  slip_code TEXT NOT NULL UNIQUE,
+  job_id INTEGER NOT NULL REFERENCES casting_jobs(id),
+  estimate_g REAL NOT NULL,
+  source_label TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT '影子',
+  is_actual INTEGER NOT NULL DEFAULT 0,
+  promoted_job_weight_g REAL DEFAULT NULL,
+  promoted_at TEXT DEFAULT '',
+  note TEXT DEFAULT '',
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+
+-- 每次称重入口尝试的审计：空读拒绝与实称接受都留痕。
+CREATE TABLE IF NOT EXISTS scale_read_attempts (
+  id INTEGER PRIMARY KEY,
+  job_id INTEGER NOT NULL,
+  lane TEXT DEFAULT '',
+  screen_blank INTEGER NOT NULL DEFAULT 0,
+  raw_reading_g REAL DEFAULT NULL,
+  offered_estimate_g REAL DEFAULT NULL,
+  outcome TEXT NOT NULL,
+  reason TEXT DEFAULT '',
+  operator TEXT DEFAULT '',
+  recorded_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS pour_events (
@@ -98,6 +135,7 @@ CREATE TABLE IF NOT EXISTS pour_events (
   job_id INTEGER NOT NULL REFERENCES casting_jobs(id),
   event_type TEXT NOT NULL,
   detail TEXT DEFAULT '',
+  kind TEXT NOT NULL DEFAULT '实称扣减',
   recorded_at TEXT NOT NULL,
   operator TEXT DEFAULT ''
 );
@@ -133,6 +171,8 @@ CREATE TABLE IF NOT EXISTS job_timeline (
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON casting_jobs(status);
 CREATE INDEX IF NOT EXISTS idx_claims_active ON mold_claims(mold_id, active);
 CREATE INDEX IF NOT EXISTS idx_bays_status ON cure_bays(status);
+CREATE INDEX IF NOT EXISTS idx_slips_job ON estimate_slips(job_id, status);
+CREATE INDEX IF NOT EXISTS idx_scale_attempts_job ON scale_read_attempts(job_id);
 """
 
 
@@ -143,15 +183,40 @@ def utc_now() -> str:
 def connect(path: Path | None = None) -> sqlite3.Connection:
     p = path or db_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(p), check_same_thread=False)
+    conn = sqlite3.connect(str(p), check_same_thread=False, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
     return conn
+
+
+def _migrate_columns(conn: sqlite3.Connection) -> None:
+    """对既有库补列（新库的 SCHEMA 已含全部列，这里只做幂等升级）。"""
+    def table_columns(table: str) -> set[str]:
+        return {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+    job_cols = table_columns("casting_jobs")
+    job_additions = (
+        ("weight_verified", "ALTER TABLE casting_jobs ADD COLUMN weight_verified INTEGER NOT NULL DEFAULT 0"),
+        ("weight_source", "ALTER TABLE casting_jobs ADD COLUMN weight_source TEXT NOT NULL DEFAULT '未称'"),
+        ("scale_reading_g", "ALTER TABLE casting_jobs ADD COLUMN scale_reading_g REAL DEFAULT NULL"),
+        ("scale_blank", "ALTER TABLE casting_jobs ADD COLUMN scale_blank INTEGER NOT NULL DEFAULT 0"),
+        ("weight_recorded_at", "ALTER TABLE casting_jobs ADD COLUMN weight_recorded_at TEXT DEFAULT ''"),
+    )
+    for name, ddl in job_additions:
+        if name not in job_cols:
+            conn.execute(ddl)
+
+    event_cols = table_columns("pour_events")
+    if "kind" not in event_cols:
+        conn.execute("ALTER TABLE pour_events ADD COLUMN kind TEXT NOT NULL DEFAULT '实称扣减'")
+    conn.commit()
 
 
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
     conn.commit()
+    _migrate_columns(conn)
 
 
 def _insert_user(conn: sqlite3.Connection, row: dict[str, Any]) -> None:

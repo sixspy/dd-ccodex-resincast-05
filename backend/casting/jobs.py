@@ -173,6 +173,44 @@ def metrics_buckets(conn: sqlite3.Connection) -> dict[str, int]:
     return out
 
 
+def weight_quality_summary(conn: sqlite3.Connection) -> dict[str, Any]:
+    """指标台/报表共用的称重质量投影。
+
+    实称口径只统计 ``weight_verified=1`` 的正式行；影子估算条单列，
+    永远不并入 ``actual_pour_g``，从数据层杜绝「影子估算误标已称实重」。
+    """
+    row = conn.execute(
+        """
+        SELECT
+            COALESCE(SUM(CASE WHEN j.weight_verified = 1 THEN 1 ELSE 0 END), 0) AS actual_jobs,
+            COALESCE(SUM(CASE WHEN j.weight_verified = 1 THEN j.pour_weight_g ELSE 0 END), 0.0)
+                AS actual_pour_g,
+            COALESCE((SELECT COUNT(*) FROM estimate_slips WHERE status = '影子'), 0) AS shadow_slips,
+            COALESCE((SELECT SUM(estimate_g) FROM estimate_slips WHERE status = '影子'), 0.0)
+                AS shadow_estimate_g,
+            COALESCE((SELECT COUNT(*) FROM estimate_slips WHERE status = '已升正'), 0) AS promoted_slips,
+            COALESCE((SELECT COUNT(*) FROM estimate_slips WHERE status = '已作废'), 0) AS void_slips,
+            COALESCE(SUM(
+                CASE WHEN j.status = ? AND COALESCE(j.weight_verified, 0) = 0 THEN 1 ELSE 0 END
+            ), 0) AS pouring_unweighed
+        FROM casting_jobs j
+        """,
+        (JOB_STATUS_POURING,),
+    ).fetchone()
+    return {
+        "actual_jobs": int(row["actual_jobs"]),
+        "actual_pour_g": round(float(row["actual_pour_g"]), 3),
+        "shadow_slips": int(row["shadow_slips"]),
+        "shadow_estimate_g": round(float(row["shadow_estimate_g"]), 3),
+        "promoted_slips": int(row["promoted_slips"]),
+        "void_slips": int(row["void_slips"]),
+        "pouring_unweighed": int(row["pouring_unweighed"]),
+        "shadow_label": "影子估算（非实称，不计入实产）",
+        "estimate_counted_as_actual": False,
+        "production_basis": "仅地磅实称正式重量计入实产；影子估算不计",
+    }
+
+
 def mark_demold_checked(conn: sqlite3.Connection, job_id: int, operator: str) -> dict[str, Any]:
     job = _job_row(conn, job_id)
     if job["status"] != JOB_STATUS_DEMOLD:

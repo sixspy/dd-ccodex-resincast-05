@@ -150,3 +150,76 @@
   border: 1px solid #ffb74d;
   border-radius: 14px;
 }
+
+/* resincast-05：空读禁估算顶替 的页面语义 */
+.rc-hint {
+  color: #c9b48a;
+  font-size: 0.82rem;
+  margin: 0.6rem 0 0.2rem;
+  line-height: 1.5;
+}
+.rc-badge {
+  display: inline-block;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.rc-badge-ok {
+  background: rgba(56, 142, 60, 0.28);
+  color: #a5d6a7;
+  border: 1px solid rgba(129, 199, 132, 0.55);
+}
+.rc-badge-warn {
+  background: rgba(198, 40, 40, 0.28);
+  color: #ffcdd2;
+  border: 1px solid rgba(239, 154, 154, 0.6);
+}
+.rc-banner-warn {
+  background: rgba(198, 40, 40, 0.18);
+  border: 1px solid rgba(239, 154, 154, 0.55);
+  color: #ffd9d9;
+  border-radius: 8px;
+  padding: 0.6rem 0.8rem;
+  font-size: 0.85rem;
+  line-height: 1.55;
+  margin-bottom: 0.8rem;
+}
+.rc-row-empty-scale td {
+  background: rgba(198, 40, 40, 0.10);
+}
+.rc-weight-quality h2 {
+  margin: 0 0 0.7rem;
+  font-size: 1.05rem;
+  color: #ffcc80;
+}
+.rc-wq-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 0.9rem;
+}
+.rc-wq-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  border-radius: 10px;
+  padding: 0.85rem 1rem;
+  border: 1px solid;
+}
+.rc-wq-item.ok {
+  background: rgba(56, 142, 60, 0.14);
+  border-color: rgba(129, 199, 132, 0.45);
+}
+.rc-wq-item.warn {
+  background: rgba(198, 40, 40, 0.14);
+  border-color: rgba(239, 154, 154, 0.5);
+}
+.rc-wq-label { font-size: 0.82rem; color: #ffe0b2; }
+.rc-wq-num { font-size: 1.7rem; font-weight: 700; color: #fff8e1; }
+.rc-wq-item.warn .rc-wq-num { color: #ffcdd2; }
+.rc-wq-sub { font-size: 0.78rem; color: #c9b48a; }
+.rc-wq-basis { font-size: 0.82rem; color: #d7c29a; margin: 0.7rem 0 0; line-height: 1.5; }
+.rc-modal-wide { max-width: 620px; width: 92vw; }
+.rc-modal-actions { display: flex; gap: 0.6rem; flex-wrap: wrap; margin: 0.4rem 0 0.8rem; }
+.rc-slip-list h3 { font-size: 0.92rem; color: #ffcc80; margin: 0.6rem 0 0.4rem; }

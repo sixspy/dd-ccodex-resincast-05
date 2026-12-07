@@ -41,6 +41,21 @@ const RcApi = {
   pourWeight(body) {
     return this.json('/api/actions/pour-weight', { method: 'POST', body: JSON.stringify(body) });
   },
+  saveEstimateSlip(body) {
+    return this.json('/api/actions/estimate-slip', { method: 'POST', body: JSON.stringify(body) });
+  },
+  estimateSlips(jobId) {
+    const q = jobId ? `?job_id=${encodeURIComponent(jobId)}` : '';
+    return this.json('/api/estimate-slips' + q);
+  },
+  voidEstimateSlip(id, reason) {
+    return this.json(`/api/actions/estimate-slip/${id}/void`, {
+      method: 'POST', body: JSON.stringify({ reason: reason || '' }),
+    });
+  },
+  inventoryLedger() {
+    return this.json('/api/inventory/ledger');
+  },
   enterCure(body) {
     return this.json('/api/actions/enter-cure', { method: 'POST', body: JSON.stringify(body) });
   },

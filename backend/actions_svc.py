@@ -18,6 +18,8 @@ from backend.db import utc_now
 from backend.inventory import pails as pail_svc
 from backend.rules import RuleError, require_non_empty, require_positive
 from backend import validators as vld
+from backend.open_cuts import empty_scale_no_estimate as scale_cut
+from backend import estimate_slips
 
 
 def claim_mold(
@@ -133,38 +135,131 @@ def record_pour_weight(
     conn: sqlite3.Connection,
     *,
     job_id: int,
-    pour_weight_g: float,
-    return_weight_g: float | None,
+    pour_weight_g: float | None = None,
+    return_weight_g: float | None = None,
     operator: str,
     same_pen: bool = True,
+    scale_reading_g: float | None = None,
+    screen_blank: bool = False,
+    estimate_g: float | None = None,
+    estimate_source: str = "",
 ) -> dict[str, Any]:
+    """称重写口（resincast-05 主链路）。
+
+    甲口径落地：空读判定与实称写入在同一 ``BEGIN IMMEDIATE`` 事务内完成，
+    并发称重被 SQLite 写锁串行化。地磅屏幕空白/回传空白（None/0/负）时，
+    无论是否递来昨日皮重估算，一律拒绝并回滚 —— 正式重量行零改、
+    料桶余量不扣、不写正式称重时间线，只留 scale_read_attempts 审计。
+
+    真实回传到达时：写正式重量（weight_verified=1, source=实称）、
+    同事务按实称扣料桶、并把该工单的影子估算条原子升正
+    （乙口径的唯一升正路径；估算值本身不被改标为实称）。
+    """
     job = job_svc.get_job(conn, job_id)
     if job["status"] != JOB_STATUS_POURING:
         raise RuleError("仅浇注中可记重量")
     if not int(job["clamp_ok"]):
         raise RuleError("模具未合模到位禁记浇注重量")
-    pw = vld.check_pour_weight(require_positive(pour_weight_g, "浇注重量须为正"))
-    rw = 0.0
-    if return_weight_g is not None:
-        rw = require_positive(return_weight_g, "回称重量须为正")
-        if not same_pen:
-            raise RuleError("浇注重量与余料回称须同笔对齐")
     if int(job["archived"]):
         raise RuleError("浇注归档后禁改配比点")
-    now = utc_now()
-    conn.execute(
-        """
-        UPDATE casting_jobs
-        SET pour_weight_g = ?, return_weight_g = ?, updated_at = ?, operator = ?
-        WHERE id = ?
-        """,
-        (pw, rw, now, operator, job_id),
+
+    raw_reading = scale_reading_g if scale_reading_g is not None else pour_weight_g
+    empty_read = scale_cut.is_empty_scale_reading(
+        screen_blank=screen_blank,
+        scale_reading_g=scale_reading_g,
+        pour_weight_g=pour_weight_g,
     )
-    if job.get("pail_id"):
-        used_kg = pw / 1000.0
-        pail_svc.deduct_remain(conn, int(job["pail_id"]), used_kg, operator)
-    job_svc.append_timeline(conn, job_id, "称重", f"浇注 {pw}g 回称 {rw}g")
-    conn.commit()
+
+    # 取即时写锁：与其它称重线的同模写入互斥，消除「无锁双双成功」。
+    own_transaction = not conn.in_transaction
+    if own_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        # 事务内重读工单，防止校验与写入之间状态被并发推进。
+        current = job_svc.get_job(conn, job_id)
+        if current["status"] != JOB_STATUS_POURING or not int(current["clamp_ok"]):
+            raise RuleError("工单状态已变化：仅浇注中且合模到位可记重量")
+
+        if empty_read:
+            # 空读：正式事务回滚（重量正式行零改、无扣减、无称重流水），
+            # 审计作为独立落账保留，然后拒绝本次写入。
+            if own_transaction:
+                conn.rollback()
+            scale_cut.log_scale_attempt(
+                conn,
+                job_id=job_id,
+                outcome=scale_cut.AUDIT_REJECT_EMPTY,
+                screen_blank=bool(screen_blank) or raw_reading is None or float(raw_reading or 0.0) <= 0,
+                raw_reading_g=raw_reading if raw_reading is not None else None,
+                offered_estimate_g=estimate_g,
+                reason=scale_cut.EMPTY_READ_MESSAGE,
+                operator=operator,
+            )
+            conn.commit()
+            raise RuleError(scale_cut.EMPTY_READ_MESSAGE)
+
+        pw = vld.check_pour_weight(require_positive(raw_reading, "浇注重量须为正"))
+        rw = 0.0
+        if return_weight_g is not None:
+            rw = require_positive(return_weight_g, "回称重量须为正")
+            if not same_pen:
+                raise RuleError("浇注重量与余料回称须同笔对齐")
+
+        now = utc_now()
+        conn.execute(
+            """
+            UPDATE casting_jobs
+            SET pour_weight_g = ?, return_weight_g = ?,
+                weight_verified = 1, weight_source = '实称',
+                scale_reading_g = ?, scale_blank = 0, weight_recorded_at = ?,
+                updated_at = ?, operator = ?
+            WHERE id = ?
+            """,
+            (pw, rw, pw, now, now, operator, job_id),
+        )
+        if current.get("pail_id"):
+            pail_svc.deduct_remain(
+                conn,
+                int(current["pail_id"]),
+                pw / 1000.0,
+                operator,
+                job_id=job_id,
+                kind="实称扣减",
+                commit=False,
+            )
+        job_svc.append_timeline(
+            conn,
+            job_id,
+            "称重",
+            f"实称浇注 {pw:g}g 回称 {rw:g}g（地磅回传，非估算）",
+        )
+        promoted = estimate_slips.promote_for_real_reading(
+            conn, job_id=job_id, real_g=pw, promoted_at=now
+        )
+        for slip in promoted:
+            job_svc.append_timeline(
+                conn,
+                job_id,
+                "估算升正",
+                f"影子估算 {float(slip['estimate_g']):g}g"
+                f"（来源：{slip.get('source_label') or '估算纸条'}）"
+                f"已由真实地磅读数 {pw:g}g 原子升正；估算身份保留，不冒充实称",
+            )
+        scale_cut.log_scale_attempt(
+            conn,
+            job_id=job_id,
+            outcome=scale_cut.AUDIT_ACCEPT_REAL,
+            screen_blank=False,
+            raw_reading_g=pw,
+            offered_estimate_g=estimate_g,
+            reason="真实地磅回传",
+            operator=operator,
+        )
+        conn.commit()
+    except RuleError:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     return job_svc.get_job(conn, job_id)
 
 

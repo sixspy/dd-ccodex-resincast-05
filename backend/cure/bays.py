@@ -12,7 +12,8 @@ from backend.rules import RuleError
 def list_bays(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = conn.execute(
         """
-        SELECT b.*, j.job_code
+        SELECT b.*, j.job_code, j.pour_weight_g AS job_pour_weight_g,
+               j.weight_verified AS job_weight_verified
         FROM cure_bays b
         LEFT JOIN casting_jobs j ON j.id = b.current_job_id
         ORDER BY b.bay_code

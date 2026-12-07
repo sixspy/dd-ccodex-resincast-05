@@ -16,7 +16,9 @@ def list_samples(
     if job_id:
         rows = conn.execute(
             """
-            SELECT s.*, j.job_code
+            SELECT s.*, j.job_code, j.pour_weight_g AS job_pour_weight_g,
+                   j.weight_verified AS job_weight_verified, j.weight_source AS job_weight_source,
+                   j.status AS job_status
             FROM hardness_samples s
             JOIN casting_jobs j ON j.id = s.job_id
             WHERE s.job_id = ?
@@ -27,7 +29,9 @@ def list_samples(
     else:
         rows = conn.execute(
             """
-            SELECT s.*, j.job_code
+            SELECT s.*, j.job_code, j.pour_weight_g AS job_pour_weight_g,
+                   j.weight_verified AS job_weight_verified, j.weight_source AS job_weight_source,
+                   j.status AS job_status
             FROM hardness_samples s
             JOIN casting_jobs j ON j.id = s.job_id
             ORDER BY s.id DESC
